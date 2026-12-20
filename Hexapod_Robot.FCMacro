@@ -1,0 +1,539 @@
+# -*- coding: utf-8 -*-
+# =============================================================================
+#  Hexapod_Robot.FCMacro  -  FreeCAD macro (FreeCAD 0.20 / 0.21 / 1.0)
+#
+#  Builds a complete 6-legged (hexapod) walking robot, modelled from the
+#  reference video: carbon-fibre top & bottom decks, aluminium standoffs,
+#  18 servos (3 per leg) with horns and silver brackets, green anodised
+#  femur plates with windows, curved carbon-fibre tibias, rubber feet,
+#  front camera + pan bracket, two front hooks (mandibles), rear mast with
+#  roller, controller board, battery, servo cables and all bolts.
+#
+#  HOW TO USE
+#    FreeCAD -> Macro -> Macros... -> select this file -> Execute
+#    (or open it in the macro editor and press the green "run" arrow)
+#
+#  Every leg is a real kinematic chain (coxa -> femur -> tibia).  With
+#  ANIMATE = True a tripod walking gait plays in the 3D view (like the
+#  video).  Run  stop_walk()  in the Python console to stop it.
+#
+#  All dimensions are in millimetres.  X = forward, Y = left, Z = up.
+# =============================================================================
+
+import math
+import FreeCAD as App
+import Part
+
+# ----------------------------------------------------------------- settings --
+DOC_NAME     = "Hexapod_Robot"
+ANIMATE      = True          # play tripod walking gait in the GUI
+GAIT_PERIOD  = 1.4           # seconds per full gait cycle
+STRIDE_DEG   = 14.0          # coxa swing amplitude (+/-)
+LIFT_DEG     = 22.0          # femur lift during swing
+EXPORT_STEP  = ""            # e.g. "C:/temp/hexapod.step"  ("" = no export)
+
+# ---------------------------------------------------------- main dimensions --
+BASE_Z       = 92.0          # height of femur-servo axis above the floor
+PLATE_T      = 3.0           # carbon plate thickness
+TOP_Z0       = BASE_Z + 13.0 # underside of top deck
+BOT_Z0       = BASE_Z - 27.0 # underside of bottom deck
+COXA_L       = 40.0          # coxa axis -> femur axis
+FEMUR_L      = 70.0          # femur axis -> knee axis
+FEMUR_PITCH0 = 35.0          # standing femur angle (deg, up)
+PLATE_GAP    = 21.0          # inner face of femur plates from leg mid-plane
+GREEN_T      = 3.0           # green aluminium plate thickness
+
+# body outline (elongated octagon)
+BODY = [(105, 35), (70, 70), (-70, 70), (-105, 35),
+        (-105, -35), (-70, -70), (70, -70), (105, -35)]
+
+# leg mount points: name, x, y, yaw(deg), side(+1 left / -1 right), gait group
+LEGS = [
+    ("LF",  87.5,  52.5,   45.0, +1, 0),
+    ("LM",   0.0,  70.0,   90.0, +1, 1),
+    ("LR", -87.5,  52.5,  135.0, +1, 0),
+    ("RF",  87.5, -52.5,  -45.0, -1, 1),
+    ("RM",   0.0, -70.0,  -90.0, -1, 0),
+    ("RR", -87.5, -52.5, -135.0, -1, 1),
+]
+
+# ------------------------------------------------------------------ colours --
+CARBON  = (0.10, 0.10, 0.11)
+GREEN   = (0.05, 0.42, 0.20)
+SILVER  = (0.78, 0.79, 0.80)
+STEEL   = (0.60, 0.61, 0.63)
+SERVO   = (0.13, 0.13, 0.14)
+RUBBER  = (0.06, 0.06, 0.06)
+ORANGE  = (0.95, 0.50, 0.08)
+BROWN   = (0.45, 0.22, 0.08)
+PCB     = (0.05, 0.30, 0.12)
+LENS    = (0.02, 0.02, 0.05)
+GOLD    = (0.85, 0.65, 0.15)
+
+V = App.Vector
+
+# =============================================================================
+#  geometry helpers
+# =============================================================================
+def box(x0, y0, z0, x1, y1, z1):
+    """axis-aligned box between two corners"""
+    return Part.makeBox(abs(x1 - x0), abs(y1 - y0), abs(z1 - z0),
+                        V(min(x0, x1), min(y0, y1), min(z0, z1)))
+
+
+def cyl(r, p0, p1):
+    """cylinder of radius r from point p0 to point p1"""
+    d = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
+    h = math.sqrt(d[0] ** 2 + d[1] ** 2 + d[2] ** 2)
+    return Part.makeCylinder(r, h, V(*p0), V(d[0] / h, d[1] / h, d[2] / h))
+
+
+def cone(r_start, r_end, p0, p1):
+    d = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
+    h = math.sqrt(d[0] ** 2 + d[1] ** 2 + d[2] ** 2)
+    return Part.makeCone(r_start, r_end, h, V(*p0), V(d[0] / h, d[1] / h, d[2] / h))
+
+
+def prism_xy(pts, z0, h):
+    """polygon in the XY plane extruded upward"""
+    w = Part.makePolygon([V(x, y, z0) for (x, y) in pts] + [V(pts[0][0], pts[0][1], z0)])
+    return Part.Face(w).extrude(V(0, 0, h))
+
+
+def prism_xz(pts, y0, t):
+    """polygon in the XZ plane (x,z pairs) extruded along +Y"""
+    w = Part.makePolygon([V(x, y0, z) for (x, z) in pts] + [V(pts[0][0], y0, pts[0][1])])
+    return Part.Face(w).extrude(V(0, t, 0))
+
+
+def circle_pts(cx, cz, r, n=20, a0=0.0, a1=360.0):
+    return [(cx + r * math.cos(math.radians(a0 + (a1 - a0) * i / n)),
+             cz + r * math.sin(math.radians(a0 + (a1 - a0) * i / n))) for i in range(n + 1)]
+
+
+def compound(shapes):
+    return Part.makeCompound(shapes)
+
+
+def stadium_xz(p0, p1, r, n=12):
+    """rounded bar (slot shape) between two points in XZ"""
+    ang = math.degrees(math.atan2(p1[1] - p0[1], p1[0] - p0[0]))
+    pts = circle_pts(p1[0], p1[1], r, n, ang - 90, ang + 90)
+    pts += circle_pts(p0[0], p0[1], r, n, ang + 90, ang + 270)
+    return pts
+
+
+def band_xz(centre, widths):
+    """closed outline around a poly-line centre with per-point half widths"""
+    left, right = [], []
+    n = len(centre)
+    for i in range(n):
+        a = centre[max(i - 1, 0)]
+        b = centre[min(i + 1, n - 1)]
+        dx, dz = b[0] - a[0], b[1] - a[1]
+        L = math.hypot(dx, dz) or 1.0
+        nx, nz = -dz / L, dx / L
+        w = widths[i]
+        left.append((centre[i][0] + nx * w, centre[i][1] + nz * w))
+        right.append((centre[i][0] - nx * w, centre[i][1] - nz * w))
+    return left + right[::-1]
+
+
+def bezier(p0, p1, p2, n=24):
+    out = []
+    for i in range(n + 1):
+        t = i / float(n)
+        a, b, c = (1 - t) ** 2, 2 * (1 - t) * t, t * t
+        out.append((a * p0[0] + b * p1[0] + c * p2[0], a * p0[1] + b * p1[1] + c * p2[1]))
+    return out
+
+
+def socket_bolt(p, axis, r=2.6, h=1.8):
+    """bolt head sitting on a face; axis = unit outward direction tuple"""
+    return cyl(r, p, (p[0] + axis[0] * h, p[1] + axis[1] * h, p[2] + axis[2] * h))
+
+
+# ----------------------------------------------------------- 4x4 matrices ---
+def m_mul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
+
+
+def m_T(x, y, z):
+    return [[1, 0, 0, x], [0, 1, 0, y], [0, 0, 1, z], [0, 0, 0, 1]]
+
+
+def m_Rz(deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return [[c, -s, 0, 0], [s, c, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+
+
+def m_Ry(deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return [[c, 0, s, 0], [0, 1, 0, 0], [-s, 0, c, 0], [0, 0, 0, 1]]
+
+
+def to_placement(m):
+    flat = [m[i][j] for i in range(4) for j in range(4)]
+    return App.Placement(App.Matrix(*flat))
+
+
+# =============================================================================
+#  document / part registry
+# =============================================================================
+doc = App.newDocument(DOC_NAME)
+ALL = []                # every created object
+SEGMENTS = {}           # (leg, segment) -> [objects]
+
+
+def group(name, parent=None):
+    g = doc.addObject("App::DocumentObjectGroup", name)
+    if parent is not None:
+        parent.addObject(g)
+    return g
+
+
+def part(name, shape, colour, grp, seg=None):
+    o = doc.addObject("Part::Feature", name)
+    o.Shape = shape
+    o.Label = name
+    grp.addObject(o)
+    if App.GuiUp:
+        try:
+            o.ViewObject.ShapeColor = colour
+            if colour in (SILVER, STEEL):
+                o.ViewObject.Shininess = 0.6 if hasattr(o.ViewObject, "Shininess") else None
+        except Exception:
+            pass
+    ALL.append(o)
+    if seg is not None:
+        SEGMENTS.setdefault(seg, []).append(o)
+    return o
+
+
+ROOT = group("Hexapod_Robot")
+
+# =============================================================================
+#  BODY
+# =============================================================================
+G_BODY = group("Body", ROOT)
+G_DECK = group("Decks", G_BODY)
+
+
+def deck(z0, with_slots):
+    s = prism_xy(BODY, z0, PLATE_T)
+    tools = []
+    # perimeter bolt holes
+    for (x, y) in BODY:
+        k = 0.88
+        tools.append(cyl(1.6, (x * k, y * k, z0 - 1), (x * k, y * k, z0 + PLATE_T + 1)))
+    if with_slots:
+        # decorative / wiring slots seen on the top deck
+        for (cx, cy, lx, ly) in [(40, 18, 34, 7), (40, -18, 34, 7), (0, 30, 40, 7),
+                                 (0, -30, 40, 7), (-40, 18, 34, 7), (-40, -18, 34, 7),
+                                 (0, 0, 26, 14), (62, 0, 8, 26), (-62, 0, 8, 26)]:
+            tools.append(box(cx - lx / 2, cy - ly / 2, z0 - 1, cx + lx / 2, cy + ly / 2, z0 + PLATE_T + 1))
+        # mounting hole grid (flight-controller pattern 30.5 mm)
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                tools.append(cyl(1.6, (sx * 15.25 + 22, sy * 15.25, z0 - 1),
+                                 (sx * 15.25 + 22, sy * 15.25, z0 + PLATE_T + 1)))
+    else:
+        # bottom deck: cable pass-throughs and lightening holes
+        for (cx, cy) in [(50, 0), (-50, 0), (0, 0)]:
+            tools.append(cyl(9, (cx, cy, z0 - 1), (cx, cy, z0 + PLATE_T + 1)))
+    # holes for the six coxa servo horns
+    for (_, lx, ly, yaw, _, _) in LEGS:
+        tools.append(cyl(7, (lx, ly, z0 - 1), (lx, ly, z0 + PLATE_T + 1)))
+    return s.cut(compound(tools))
+
+
+part("Top_Deck_Carbon", deck(TOP_Z0, True), CARBON, G_DECK)
+part("Bottom_Deck_Carbon", deck(BOT_Z0, False), CARBON, G_DECK)
+
+# standoffs + bolts
+G_STAND = group("Standoffs_and_Bolts", G_BODY)
+for i, (x, y) in enumerate(BODY):
+    k = 0.88
+    p = (x * k, y * k)
+    part("Standoff_%d" % (i + 1),
+         cyl(3.2, (p[0], p[1], BOT_Z0 + PLATE_T), (p[0], p[1], TOP_Z0)), SILVER, G_STAND)
+    part("Deck_Bolt_Top_%d" % (i + 1),
+         socket_bolt((p[0], p[1], TOP_Z0 + PLATE_T), (0, 0, 1), 2.8, 2.0), STEEL, G_STAND)
+    part("Deck_Bolt_Bottom_%d" % (i + 1),
+         socket_bolt((p[0], p[1], BOT_Z0), (0, 0, -1), 2.8, 2.0), STEEL, G_STAND)
+
+# --------------------------------------------------------------- electronics --
+G_ELEC = group("Electronics", G_BODY)
+ez = BOT_Z0 + PLATE_T
+part("Battery_2S_LiPo", box(-60, -22, ez + 1, 0, 22, ez + 24), (0.12, 0.16, 0.35), G_ELEC)
+part("Battery_Strap", box(-34, -23, ez + 0.5, -26, 23, ez + 25), RUBBER, G_ELEC)
+part("Servo_Controller_PCB", box(8, -26, ez + 12, 58, 26, ez + 13.6), PCB, G_ELEC)
+for i in range(4):
+    sx = 12 + i * 11
+    part("PCB_Spacer_%d" % (i + 1), cyl(2.0, (sx if i < 2 else sx, -22 if i % 2 else 22, ez),
+                                        (sx, -22 if i % 2 else 22, ez + 12)), GOLD, G_ELEC)
+# header pins block (orange/brown cables plug in here)
+part("Servo_Header_Pins", box(14, -24, ez + 13.6, 52, -14, ez + 22), RUBBER, G_ELEC)
+part("Header_Pins_2", box(14, 14, ez + 13.6, 52, 24, ez + 22), RUBBER, G_ELEC)
+part("Microcontroller_Chip", box(26, -6, ez + 13.6, 40, 8, ez + 15.2), (0.05, 0.05, 0.05), G_ELEC)
+part("Power_Switch", box(-90, -6, ez + 2, -78, 6, ez + 10), (0.2, 0.2, 0.2), G_ELEC)
+
+# ---------------------------------------------------------------- front head --
+G_HEAD = group("Front_Head_Camera", G_BODY)
+part("Camera_Module_Body", box(84, 4, ez + 6, 104, 30, ez + 32), (0.08, 0.08, 0.09), G_HEAD)
+part("Camera_Lens_Barrel", cyl(8.0, (104, 17, ez + 19), (111, 17, ez + 19)), (0.15, 0.15, 0.16), G_HEAD)
+part("Camera_Lens_Glass", cyl(5.0, (111, 17, ez + 19), (112, 17, ez + 19)), LENS, G_HEAD)
+part("Camera_Mount_Plate", box(80, 2, ez, 104, 32, ez + 6), SILVER, G_HEAD)
+
+# silver frame bracket with window (front-right) and pan servo behind it
+fr = box(104, -38, ez - 1, 107, -2, TOP_Z0 - 1)
+fr = fr.cut(box(103, -32, ez + 6, 108, -8, TOP_Z0 - 7))
+part("Front_Frame_Bracket", fr, SILVER, G_HEAD)
+part("Front_Frame_Side", box(80, -38, ez - 1, 104, -35, TOP_Z0 - 1).cut(
+    box(84, -39, ez + 6, 100, -34, TOP_Z0 - 7)), SILVER, G_HEAD)
+part("Pan_Servo", box(80, -31, ez + 7, 103, -9, TOP_Z0 - 8), SERVO, G_HEAD)
+part("Pan_Servo_Label", box(80, -31.4, ez + 12, 98, -31, TOP_Z0 - 13), ORANGE, G_HEAD)
+for (yy, zz) in [(-35, ez + 2), (-5, ez + 2), (-35, TOP_Z0 - 4), (-5, TOP_Z0 - 4)]:
+    part("Frame_Bolt_%d_%d" % (abs(int(yy)), int(zz)),
+         socket_bolt((107, yy, zz), (1, 0, 0), 2.2, 1.6), STEEL, G_HEAD)
+
+# ------------------------------------------------------- front hooks / jaws --
+G_HOOK = group("Front_Hooks", G_BODY)
+hook = [(0, 0), (22, 0), (30, -6), (32, -18), (28, -30), (20, -34), (14, -30),
+        (18, -26), (24, -24), (25, -16), (21, -8), (0, -8)]
+part("Hook_Mount_Bar", box(88, -28, BOT_Z0 - 6, 104, 28, BOT_Z0), SILVER, G_HOOK)
+for side, yy in (("Left", 18), ("Right", -22)):
+    pts = [(92 + x, BOT_Z0 + z) for (x, z) in hook]
+    part("Front_Hook_%s" % side, prism_xz(pts, yy, 4), SILVER, G_HOOK)
+    part("Hook_Pivot_Bolt_%s" % side,
+         cyl(2.6, (96, yy - 1.5, BOT_Z0 - 4), (96, yy + 5.5, BOT_Z0 - 4)), STEEL, G_HOOK)
+
+# ------------------------------------------------------------- rear mast -----
+G_MAST = group("Rear_Mast", G_BODY)
+mz = TOP_Z0 + PLATE_T
+mast = stadium_xz((-96, mz + 4), (-96, mz + 30), 8)
+for side, yy in (("Left", 11), ("Right", -14)):
+    part("Mast_Plate_Green_%s" % side, prism_xz(mast, yy, GREEN_T), GREEN, G_MAST)
+part("Mast_Roller", cyl(7.5, (-96, -11, mz + 26), (-96, 11, mz + 26)), STEEL, G_MAST)
+part("Mast_Axle", cyl(2.2, (-96, -16, mz + 26), (-96, 16, mz + 26)), SILVER, G_MAST)
+part("Mast_Base_Block", box(-104, -11, mz, -88, 11, mz + 8), SILVER, G_MAST)
+
+# ---------------------------------------------- main cable harness (static) --
+G_WIRE = group("Cables", G_BODY)
+
+
+def cable(name, pts, grp, seg=None, colours=(ORANGE, (0.85, 0.1, 0.05), BROWN)):
+    """3-strand servo cable along a poly-line"""
+    for k, col in enumerate(colours):
+        off = (k - 1) * 1.3
+        segs = []
+        for a, b in zip(pts[:-1], pts[1:]):
+            segs.append(cyl(0.65, (a[0], a[1], a[2] + off), (b[0], b[1], b[2] + off)))
+        part("%s_%d" % (name, k + 1), compound(segs), col, grp, seg)
+
+
+for (nm, lx, ly, yaw, side, _) in LEGS:
+    tgt = (lx * 0.72, ly * 0.72, ez + 9)
+    hdr = (33, 19 * (1 if ly >= 0 else -1), ez + 22)
+    cable("Cable_Coxa_%s" % nm, [hdr, ((hdr[0] + tgt[0]) / 2, (hdr[1] + tgt[1]) / 2, ez + 27), tgt], G_WIRE)
+
+# =============================================================================
+#  LEGS  (each segment is built in its own local frame, then placed)
+# =============================================================================
+G_LEGS = group("Legs", ROOT)
+
+
+def build_leg(nm, lx, ly, yaw, side):
+    gl = group("Leg_" + nm, G_LEGS)
+    gc = group("Leg_%s_Coxa" % nm, gl)
+    gf = group("Leg_%s_Femur" % nm, gl)
+    gt = group("Leg_%s_Tibia" % nm, gl)
+    gs = group("Leg_%s_BodyServo" % nm, gl)
+
+    # ---- coxa servo: fixed in the body, vertical output shaft at leg origin
+    sb = (nm, "base")
+    part("Leg_%s_Coxa_Servo" % nm, box(-30, -10, -22, 10, 10, 13), SERVO, gs, sb)
+    part("Leg_%s_Coxa_Servo_Ears" % nm, box(-37, -10, 5, 17, 10, 7.5), SERVO, gs, sb)
+    part("Leg_%s_Coxa_Servo_Sticker" % nm, box(-26, -10.4, -15, 4, -10, 3), ORANGE, gs, sb)
+    part("Leg_%s_Coxa_Servo_Mount_Bracket" % nm,
+         box(-34, -12, -24, 14, 12, -22).fuse(box(-34, -12, -24, -32, 12, 13)), SILVER, gs, sb)
+
+    # ---- coxa segment: horn + U bracket + femur servo (rotates about Z)
+    sc = (nm, "coxa")
+    part("Leg_%s_Coxa_Horn" % nm, cyl(11, (0, 0, 16), (0, 0, 18.5)), SILVER, gc, sc)
+    part("Leg_%s_Coxa_Horn_Screw" % nm, cyl(2.5, (0, 0, 18.5), (0, 0, 20)), STEEL, gc, sc)
+    top = box(-8, -13, 18.5, 52, 13, 21).cut(box(14, -6, 17, 34, 6, 22))
+    part("Leg_%s_Coxa_Top_Bracket" % nm, top, SILVER, gc, sc)
+    part("Leg_%s_Coxa_Drop_Plate" % nm, box(50, -13, -30, 53, 13, 21), SILVER, gc, sc)
+    part("Leg_%s_Coxa_Bottom_Plate" % nm, box(26, -13, -33, 53, 13, -30), SILVER, gc, sc)
+    part("Leg_%s_Femur_Servo" % nm, box(30, -18, -29, 50, 18, 12), SERVO, gc, sc)
+    part("Leg_%s_Femur_Servo_Ears" % nm, box(30, -18, 4, 50, 18, 6.5).fuse(
+        box(28, -18, -29, 30, 18, 12)), SERVO, gc, sc)
+    part("Leg_%s_Femur_Servo_Sticker" % nm, box(32, -18.4, -22, 48, -18, 2), ORANGE, gc, sc)
+    bolts = [socket_bolt((bx, by, 21), (0, 0, 1), 2.0, 1.4)
+             for bx in (-3, 44) for by in (-8, 8)]
+    bolts += [socket_bolt((53, by, bz), (1, 0, 0), 2.0, 1.4) for by in (-8, 8) for bz in (-22, 10)]
+    part("Leg_%s_Coxa_Bolts" % nm, compound(bolts), STEEL, gc, sc)
+    cable("Leg_%s_Cable_Femur" % nm, [(-6, 12, 0), (10, 15, 6), (30, 19, 4)], gc, sc)
+
+    # ---- femur segment: two green plates (rotates about local Y at femur axis)
+    sf = (nm, "femur")
+    # kinked arm outline, origin = femur axis, knee at (FEMUR_L, 0)
+    outline = (circle_pts(0, 0, 15, 14, 90, 270) + [(20, -6), (45, -6)] +
+               circle_pts(FEMUR_L, 0, 15, 14, -90, 90) + [(45, 22), (20, 22)])
+    win = [(24, 0), (42, 0), (42, 14), (24, 14)]          # window cut-out
+    for side_nm, y0 in (("Outer", PLATE_GAP), ("Inner", -PLATE_GAP - GREEN_T)):
+        p = prism_xz(outline, y0, GREEN_T)
+        cuts = [prism_xz(win, y0 - 1, GREEN_T + 2)]
+        for hx, hz in [(0, 0), (FEMUR_L, 0)]:
+            cuts.append(cyl(4.5, (hx, y0 - 1, hz), (hx, y0 + GREEN_T + 1, hz)))
+        part("Leg_%s_Femur_Plate_%s_Green" % (nm, side_nm), p.cut(compound(cuts)), GREEN, gf, sf)
+    # horns / bearings at both ends
+    part("Leg_%s_Femur_Horn" % nm, cyl(11, (0, 18, 0), (0, PLATE_GAP, 0)), SILVER, gf, sf)
+    part("Leg_%s_Femur_Bearing" % nm, cyl(7, (0, -PLATE_GAP, 0), (0, -18, 0)), STEEL, gf, sf)
+    # knee servo lives between the femur plates (seen through the window)
+    part("Leg_%s_Knee_Servo" % nm, box(38, -18, -10, 80, 18, 10), SERVO, gf, sf)
+    part("Leg_%s_Knee_Servo_Ears" % nm, box(44, -18, -10, 46.5, 18, 10).fuse(
+        box(78, -18, -12, 80, 18, 12)), SERVO, gf, sf)
+    part("Leg_%s_Knee_Servo_Sticker" % nm, box(50, -18.4, -6, 74, -18, 6), ORANGE, gf, sf)
+    # spacers + green cross-bar (the "ladder" look when seen edge-on)
+    part("Leg_%s_Femur_Spacer_1" % nm, cyl(3.5, (22, -PLATE_GAP, 17), (22, PLATE_GAP, 17)), SILVER, gf, sf)
+    part("Leg_%s_Femur_Spacer_2" % nm, cyl(3.5, (45, -PLATE_GAP, 17), (45, PLATE_GAP, 17)), SILVER, gf, sf)
+    part("Leg_%s_Femur_Crossbar_Green" % nm,
+         box(28, -PLATE_GAP, 18, 40, PLATE_GAP, 21), GREEN, gf, sf)
+    fb = []
+    for y0, d in ((PLATE_GAP + GREEN_T, 1), (-PLATE_GAP - GREEN_T, -1)):
+        for (bx, bz) in [(-8, 8), (22, 17), (45, 17), (78, 8), (-8, -8), (22, -1), (45, -1), (78, -8)]:
+            fb.append(socket_bolt((bx, y0, bz), (0, d, 0), 2.4, 1.6))
+    part("Leg_%s_Femur_Bolts" % nm, compound(fb), STEEL, gf, sf)
+    cable("Leg_%s_Cable_Knee" % nm, [(4, 17, 6), (30, 17, 10), (50, 15, 6)], gf, sf)
+
+    # ---- tibia segment (rotates about local Y at the knee)
+    st = (nm, "tibia")
+    # green knee brackets
+    kb = stadium_xz((0, 0), (24, -10), 12)
+    for side_nm, y0 in (("Outer", PLATE_GAP + GREEN_T + 0.2), ("Inner", -PLATE_GAP - 2 * GREEN_T - 0.2)):
+        part("Leg_%s_Tibia_Bracket_%s_Green" % (nm, side_nm), prism_xz(kb, y0, GREEN_T), GREEN, gt, st)
+    part("Leg_%s_Knee_Horn" % nm, cyl(10.5, (0, 18, 0), (0, PLATE_GAP + GREEN_T + 0.2, 0)), SILVER, gt, st)
+    part("Leg_%s_Knee_Bearing" % nm, cyl(6.5, (0, -PLATE_GAP - GREEN_T - 0.2, 0), (0, -18, 0)), STEEL, gt, st)
+    part("Leg_%s_Tibia_Clamp_Block" % nm,
+         box(14, -PLATE_GAP - GREEN_T, -20, 30, PLATE_GAP + GREEN_T, -6), SILVER, gt, st)
+    # curved carbon-fibre blade from knee to foot
+    cen = bezier((22, -10), (62, -44), (36, -112), 26)
+    wid = [11 - 5.0 * i / (len(cen) - 1) for i in range(len(cen))]
+    blade = prism_xz(band_xz(cen, wid), -4, 8)
+    blade = blade.cut(compound([cyl(1.6, (x, -5, z), (x, 5, z))
+                                for (x, z) in (cen[3], cen[8], cen[14])]))
+    part("Leg_%s_Tibia_Blade_Carbon" % nm, blade, CARBON, gt, st)
+    tb = [socket_bolt((x, 4, z), (0, 1, 0), 2.2, 1.4) for (x, z) in (cen[3], cen[8], cen[14])]
+    tb += [socket_bolt((x, PLATE_GAP + 2 * GREEN_T + 0.2, z), (0, 1, 0), 2.2, 1.4)
+           for (x, z) in ((18, -8), (28, -14))]
+    part("Leg_%s_Tibia_Bolts" % nm, compound(tb), STEEL, gt, st)
+    # foot: steel stem + rubber cup
+    fx, fz = cen[-1]
+    part("Leg_%s_Foot_Stem" % nm, cyl(3.8, (fx, 0, fz + 4), (fx, 0, fz - 9)), STEEL, gt, st)
+    part("Leg_%s_Foot_Rubber" % nm,
+         cone(7.5, 13.0, (fx, 0, fz - 9), (fx, 0, fz - 18)), RUBBER, gt, st)
+    part("Leg_%s_Foot_Pad" % nm, cyl(13.0, (fx, 0, fz - 18), (fx, 0, fz - 20)), RUBBER, gt, st)
+
+
+for (nm, lx, ly, yaw, side, grp_id) in LEGS:
+    build_leg(nm, lx, ly, yaw, side)
+
+# =============================================================================
+#  POSE / KINEMATICS
+# =============================================================================
+def leg_matrices(lx, ly, yaw, coxa, femur, knee):
+    base = m_mul(m_T(lx, ly, BASE_Z), m_Rz(yaw))
+    mc = m_mul(base, m_Rz(coxa))
+    mf = m_mul(m_mul(mc, m_T(COXA_L, 0, 0)), m_Ry(-femur))
+    mt = m_mul(m_mul(mf, m_T(FEMUR_L, 0, 0)), m_Ry(femur + knee))
+    return {"base": base, "coxa": mc, "femur": mf, "tibia": mt}
+
+
+def gait_angles(phase, side, grp_id):
+    """tripod gait: returns coxa, femur, knee angles (deg)"""
+    u = (phase + 0.5 * grp_id) % 1.0
+    if u < 0.5:                          # swing (foot in the air)
+        s = u / 0.5
+        c = STRIDE_DEG * math.cos(math.pi * s)
+        lift = math.sin(math.pi * s)
+    else:                                # stance (foot pushes backward)
+        s = (u - 0.5) / 0.5
+        c = STRIDE_DEG * (2 * s - 1)
+        lift = 0.0
+    return side * c, FEMUR_PITCH0 + LIFT_DEG * lift, -0.6 * LIFT_DEG * lift
+
+
+def set_pose(phase=None):
+    for (nm, lx, ly, yaw, side, grp_id) in LEGS:
+        if phase is None:
+            c, f, k = 0.0, FEMUR_PITCH0, 0.0
+        else:
+            c, f, k = gait_angles(phase, side, grp_id)
+        mats = leg_matrices(lx, ly, yaw, c, f, k)
+        for segname, m in mats.items():
+            pl = to_placement(m)
+            for o in SEGMENTS.get((nm, segname), []):
+                o.Placement = pl
+
+
+set_pose(None)
+doc.recompute()
+
+if App.GuiUp:
+    try:
+        import FreeCADGui as Gui
+        Gui.SendMsgToActiveView("ViewFit")
+        Gui.activeDocument().activeView().viewIsometric()
+        Gui.SendMsgToActiveView("ViewFit")
+    except Exception:
+        pass
+
+# ----------------------------------------------------------------- export ----
+if EXPORT_STEP:
+    try:
+        if App.GuiUp:
+            import ImportGui
+            ImportGui.export(ALL, EXPORT_STEP)
+        else:
+            import Import
+            Import.export(ALL, EXPORT_STEP)
+        App.Console.PrintMessage("STEP exported to %s\n" % EXPORT_STEP)
+    except Exception as e:
+        App.Console.PrintError("STEP export failed: %s\n" % e)
+
+# ---------------------------------------------------------------- animation --
+_walk = {"timer": None, "t": 0.0}
+
+
+def _tick():
+    _walk["t"] += 0.04
+    set_pose((_walk["t"] / GAIT_PERIOD) % 1.0)
+
+
+def start_walk():
+    try:
+        from PySide import QtCore
+    except ImportError:
+        from PySide2 import QtCore
+    if _walk["timer"] is None:
+        _walk["timer"] = QtCore.QTimer()
+        _walk["timer"].timeout.connect(_tick)
+    _walk["timer"].start(40)
+
+
+def stop_walk():
+    if _walk["timer"] is not None:
+        _walk["timer"].stop()
+    set_pose(None)
+
+
+if App.GuiUp and ANIMATE:
+    try:
+        start_walk()
+        App.Console.PrintMessage("Hexapod walking - run stop_walk() to stop.\n")
+    except Exception as e:
+        App.Console.PrintWarning("Animation not started: %s\n" % e)
+
+App.Console.PrintMessage("Hexapod robot built: %d parts.\n" % len(ALL))
